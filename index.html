@@ -2003,6 +2003,39 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
     }
     return res;
   }
+  // PAP from the oil ring: the track is a circle around the rotation axis, so the ring points (on the sphere) lie on one plane.
+  // Its normal is the axis; the end on the bowler's side (right of the grip for right-handers) is the PAP.
+  // o: {img, edge, cone, fFac, f1, f2, th, ring:[[x,y]...], hand}
+  function papFromRing(o) {
+    var circ = circle3(o.edge); if (!circ) return { err: "공 테두리를 다시 맞춰 주세요" };
+    if (o.cone) circ = { x: circ.x, y: circ.y, r: circ.r, cone: o.cone };
+    var M = model(o.img, circ, o.fFac || 0.75), P = function (p) { return p.length === 3 ? p : M.onBall(p[0], p[1]); };
+    if (!o.ring || o.ring.length < 3) return { err: "링 위 점을 3개 이상 찍어 주세요" };
+    var F1 = P(o.f1), F2 = P(o.f2), Fm = nrm(add(F1, F2)), T = P(o.th), G = nrm(add(Fm, T)), up = tangentTo(G, Fm), right = nrm(cross(up, G)), side = o.hand === "L" ? -1 : 1;
+    var X = o.ring.map(P), m = [0, 0, 0]; X.forEach(function (x) { m = add(m, x); }); m = mul(m, 1 / X.length);
+    var S = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; X.forEach(function (x) { var d = sub(x, m); for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) S[i][j] += d[i] * d[j]; });
+    var n = smallestEig(S); if (!n) return { err: "링 점이 한 줄에 몰려 있어요. 링을 따라 넓게 찍어 주세요" };
+    if (dot(n, right) * side < 0) n = mul(n, -1); // PAP = axis end on the bowler's side of the grip
+    var d = dot(n, m), res = X.map(function (x) { return dot(n, x) - d; }), rms = Math.sqrt(res.reduce(function (a, v) { return a + v * v; }, 0) / res.length) * R_IN;
+    // angular spread of the taps around the axis (wider = steadier fit)
+    var e1 = tangentTo(n, up), e2 = cross(n, e1), angs = X.map(function (x) { return Math.atan2(dot(x, e2), dot(x, e1)); }).sort(function (a, b) { return a - b; }), gap = 0;
+    for (var i = 0; i < angs.length; i++) { var g2 = (i ? angs[i] - angs[i - 1] : angs[0] + 2 * Math.PI - angs[angs.length - 1]); if (g2 > gap) gap = g2; }
+    var spread = 360 - gap * 180 / Math.PI;
+    // same convention the layout maths uses for papH/papV: one geodesic step from the grip centre (log map)
+    var th = Math.acos(Math.max(-1, Math.min(1, dot(G, n)))), dir = tangentTo(G, n), L = { x: R_IN * th * dot(dir, right) * side, y: R_IN * th * dot(dir, up) }, tilt = Math.asin(Math.max(-1, Math.min(1, -d))) * 180 / Math.PI;
+    var ringPoly = [], ca = Math.max(-1, Math.min(1, d)), sa = Math.sqrt(1 - ca * ca), q1 = tangentTo(n, up), q2 = cross(n, q1);
+    for (var k = 0; k <= 96; k++) { var an = k / 96 * Math.PI * 2, Y = add(mul(n, ca), add(mul(q1, sa * Math.cos(an)), mul(q2, sa * Math.sin(an)))), pp = M.toPx(Y); ringPoly.push(pp.vis ? [pp.x, pp.y] : null); }
+    return { ringPoly: ringPoly, h: L.x, v: L.y, tilt: tilt, rms: rms, spread: spread, n: X.length, papPx: M.toPx(n), gripPx: M.toPx(G), ringR: R_IN * Math.acos(Math.max(-1, Math.min(1, d))) };
+  }
+  function smallestEig(S) {
+    var A = S.map(function (row, i) { return row.map(function (v, j) { return v + (i === j ? 1e-9 : 0); }); }), v = nrm([0.577, 0.577, 0.577]);
+    function solve3(M2, b) { var a = M2[0][0], b1 = M2[0][1], c = M2[0][2], dd = M2[1][0], e = M2[1][1], f2 = M2[1][2], g = M2[2][0], h = M2[2][1], k = M2[2][2];
+      var det = a * (e * k - f2 * h) - b1 * (dd * k - f2 * g) + c * (dd * h - e * g); if (Math.abs(det) < 1e-30) return null;
+      var inv = [[e * k - f2 * h, c * h - b1 * k, b1 * f2 - c * e], [f2 * g - dd * k, a * k - c * g, c * dd - a * f2], [dd * h - e * g, b1 * g - a * h, a * e - b1 * dd]];
+      return [0, 1, 2].map(function (i) { return (inv[i][0] * b[0] + inv[i][1] * b[1] + inv[i][2] * b[2]) / det; }); }
+    for (var it = 0; it < 40; it++) { var w = solve3(A, v); if (!w) return null; v = nrm(w); }
+    return v;
+  }
   // fit a drilled hole's rim: up to 3 edge candidates per ray from the tap, then the best circle ON THE SPHERE
   // (perspective/foreshortening handled by the sphere model; concentric insert rings share one center)
   function rimFit(img, circ, id, tap, fFac) {
@@ -2040,7 +2073,7 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
     for (var k = 0; k <= 48; k++) { var an = k / 48 * Math.PI * 2, q = walk(P, add(mul(t0, Math.cos(an) * cur.rho / R_IN), mul(t1, Math.sin(an) * cur.rho / R_IN))), pp = M.toPx(q); poly.push([pp.x, pp.y]); }
     return { ok: ok, center: [x, y], rho: cur.rho, inl: inl, shift: shift, poly: poly };
   }
-  return { estimate: estimate, circle3: circle3, rimFit: rimFit, coneFit: coneFit, silhouette: silhouette, coneOutline: coneOutline };
+  return { estimate: estimate, circle3: circle3, rimFit: rimFit, coneFit: coneFit, silhouette: silhouette, coneOutline: coneOutline, papFromRing: papFromRing, model: model };
 })();
 
   // ================= drilling estimate from a ball photo =================
@@ -3883,6 +3916,11 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
           '<div class="acts"><button type="button" class="btn brand" id="lab-pick">📂 영상 고르기</button></div><input type="file" id="lab-file" accept="video/*" hidden>' +
           (clips.length ? '<span class="flabel">이 날 찍은 영상</span><ul class="plist" id="lab-clips">' + clips.map(function (c) { return '<li><button type="button" class="pl-main" data-id="' + esc(c.id) + '"><b>🎥 ' + L.hhmm(c.t) + "</b><span>" + (c.dur ? c.dur.toFixed(1) + "초" : "") + "</span></button></li>"; }).join("") + "</ul>" : "") +
           "</div>" +
+          '<div class="lab-card"><b>🎯 오일 링으로 PAP 찾기 <span class="lab-beta">베타</span></b>' +
+          '<p class="fn">던진 공에 남은 오일 링(트랙)은 PAP를 중심으로 한 원이에요. 구멍 면 사진에서 링 위를 몇 곳 찍으면 내 PAP를 계산해요.</p>' +
+          '<details class="lab-tips"><summary>📷 이렇게 찍어 주세요</summary><ul class="de-lines"><li>몇 번 던진 뒤 <b>닦기 전에</b>, 링이 잘 보이게</li><li>구멍 3개와 링이 한 사진에 같이 보이게 공 정면에서</li><li>폰 기본 카메라(1배)로 찍고 앨범에서 고르면 더 정확해요</li><li>링이 여러 줄이면 그립에 가장 가까운 진한 첫 줄을 찍어요</li></ul></details>' +
+          (function () { var pr = st.profile, last = st.papHist && st.papHist.length ? st.papHist[st.papHist.length - 1] : null; return '<p class="fn">지금 쓰는 PAP: <b>' + (pr.papCustom ? fracPlain(pr.papH) + "″ × " + (pr.papV >= 0 ? "위 " : "아래 ") + fracPlain(pr.papV) + "″" : "기본값 (아직 안 정함)") + "</b>" + (last ? " · 최근 링 분석 " + fracPlain(last.h) + "″ × " + (last.v >= 0 ? "위 " : "아래 ") + fracPlain(last.v) + "″" : "") + "</p>"; })() +
+          '<div class="acts"><button type="button" class="btn brand" id="lab-ppick">📂 링 보이는 공 사진 고르기</button></div><input type="file" id="lab-pfile" accept="image/*" hidden></div>' +
           '<div class="lab-card"><b>🔄 RPM 재기 <span class="lab-beta">베타</span></b>' +
           '<p class="fn">옆에서 찍은 슬로모션 영상으로 볼 회전수를 재요. 무늬 볼은 무늬+구멍으로, 단색 볼은 구멍+궤적 예상으로 재요. 테이프는 필요 없어요.</p>' +
           '<details class="lab-tips"><summary>📷 이렇게 찍어 주세요</summary><ul class="de-lines"><li>레인 <b>옆쪽</b>, 파울라인 근처에서 볼이 굴러가는 방향과 직각으로</li><li>볼이 화면에 <b>크게</b> 보이게 (볼이 지나가는 1~2m 구간만)</li><li><b>슬로모션</b> 모드 추천 (갤럭시·아이폰 240fps = 1/8 슬로)</li><li>폰은 고정, 엄지 구멍이 카메라 쪽을 지나가면 더 정확해요</li></ul></details>' +
@@ -3891,6 +3929,8 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
           (st.rpmHist && st.rpmHist.length ? '<span class="flabel">지난 RPM</span><ul class="plist" id="lab-rhist">' + st.rpmHist.slice(-5).reverse().map(function (h) { return '<li><div class="pl-main"><b>' + h.rpm + " RPM</b><span>" + esc(h.date || "") + " · " + (h.meas ? "측정" : "추정") + " · " + (h.mode === "pattern" ? "무늬 볼" : "단색 볼") + "</span></div></li>"; }).join("") + "</ul>" : "") +
           (hist.length ? '<span class="flabel">지난 분석</span><ul class="plist" id="lab-hist">' + hist.map(function (h) { var r = h.res; return '<li><button type="button" class="pl-main" data-h="' + esc(h.id) + '"><b>' + esc(h.date) + " · 브레이크 " + fmt1(r.bp.board) + "보드 @" + Math.round(r.bp.ft) + "ft</b><span>볼 스피드 " + r.speed.toFixed(1) + " km/h" + (h.ball ? " · " + esc(h.ball) : "") + "</span></button></li>"; }).join("") + "</ul>" : "");
         $("#lab-pick").onclick = function () { $("#lab-file").click(); };
+        $("#lab-ppick").onclick = function () { $("#lab-pfile").click(); };
+        $("#lab-pfile").onchange = function (e) { var f = e.target.files && e.target.files[0]; e.target.value = ""; if (f) { closeSheet(); setTimeout(function () { runPap(f, date); }, 220); } };
         $("#lab-rpick").onclick = function () { $("#lab-rfile").click(); };
         $("#lab-rfile").onchange = function (e) { var f = e.target.files && e.target.files[0]; e.target.value = ""; if (f) { closeSheet(); setTimeout(function () { runRpm(f, date); }, 220); } };
         $("#lab-file").onchange = function (e) { var f = e.target.files && e.target.files[0]; e.target.value = ""; if (f) { closeSheet(); setTimeout(function () { run(f, date); }, 220); } };
@@ -4233,6 +4273,121 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
           for (var k = 0; k < S * S; k++) { var Y = c.Y[k]; if (isNaN(Y)) { im.data[k * 4 + 3] = 0; continue; } var Rr = c.V[k] + Y, Bb = c.U[k] + Y, Gg = (Y - 0.299 * Rr - 0.114 * Bb) / 0.587; im.data[k * 4] = Rr; im.data[k * 4 + 1] = Gg; im.data[k * 4 + 2] = Bb; im.data[k * 4 + 3] = 255; }
           tmp.getContext("2d").putImageData(im, 0, 0); g.drawImage(tmp, i * cell + 3, 3, cell - 6, cell - 6);
         }
+      }
+    }
+
+    // ================= PAP from the oil ring (photo of the drilled face with the track ring visible) =================
+    if (!st.papHist) st.papHist = [];
+    function runPap(file, date) {
+      var wrap = document.createElement("div"); wrap.className = "de-full lab-full"; wrap.setAttribute("role", "dialog"); wrap.setAttribute("aria-label", "오일 링으로 PAP 찾기");
+      document.body.appendChild(wrap);
+      function close() { wrap.remove(); }
+      wrap.innerHTML = '<div class="de-top"><div class="de-step"><b>사진 여는 중…</b></div><button type="button" class="de-x" aria-label="닫기">×</button></div>';
+      $(".de-x", wrap).onclick = close;
+      var u = URL.createObjectURL(file), im = new Image(), f35 = null, src = null;
+      function setF() { if (src && f35) src._fFac = clamp(f35 / 43.27 * Math.hypot(src.width, src.height) / Math.max(src.width, src.height), 0.45, 3); }
+      exifF35(file).then(function (v) { f35 = v; setF(); });
+      im.onload = function () {
+        var sc = Math.min(1, 1600 / Math.max(im.width, im.height)); src = document.createElement("canvas");
+        src.width = Math.round(im.width * sc); src.height = Math.round(im.height * sc); src.getContext("2d").drawImage(im, 0, 0, src.width, src.height); URL.revokeObjectURL(u); setF();
+        tap();
+      };
+      im.onerror = function () { URL.revokeObjectURL(u); $(".de-step", wrap).innerHTML = "<b>사진을 열 수 없어요</b>"; };
+      im.src = u;
+
+      function tap() {
+        var hand = st.profile.hand || "R", W = src.width, H = src.height, U = Math.max(W, H) / 400, ID = null;
+        var P = { circ: null, cone: null, f1: null, f2: null, th: null, ring: [] }, rims = {}, step = 0, drag = null, p0 = null, preview = null, res = null;
+        var STEPS = [
+          ["공 크기 맞추기", "공의 한쪽 끝을 누른 채 반대쪽 끝까지 끌어주세요."],
+          ["손가락 구멍 하나 가운데", "중지나 약지 구멍, 순서 상관없어요."],
+          ["다른 손가락 구멍 가운데", ""],
+          ["엄지 구멍 가운데", ""],
+          ["오일 링 위를 콕콕", "그립에 가장 가까운 진한 첫 링을 따라 <b>넓게 퍼지게</b> 5곳 이상 찍어 주세요. 3곳부터 계산돼요."]];
+        wrap.innerHTML = '<div class="de-top"><div class="de-step" style="min-height:4.6em"><b id="pp-t"></b><span id="pp-h"></span></div><button type="button" class="de-x" aria-label="닫기">×</button></div>' +
+          '<div class="de-stage"><canvas class="de-cv" id="pp-cv"></canvas><canvas class="de-loupe" id="pp-lp" width="120" height="120" hidden></canvas></div>' +
+          '<div class="de-bot"><button type="button" class="btn ghost" id="pp-undo">↶ 되돌리기</button><span class="sp"></span><button type="button" class="btn brand" id="pp-go" disabled>PAP 계산</button></div>';
+        $(".de-x", wrap).onclick = close;
+        var cv = $("#pp-cv", wrap), g = cv.getContext("2d"), lp = $("#pp-lp", wrap), lg = lp.getContext("2d");
+        cv.width = W; cv.height = H;
+        function fit() { var s0 = $(".de-stage", wrap); if (!s0) return; var k = Math.min(s0.clientWidth / W, s0.clientHeight / H); cv.style.width = W * k + "px"; cv.style.height = H * k + "px"; }
+        function img() { return { w: W, h: H }; }
+        function data() { return ID || (ID = src.getContext("2d").getImageData(0, 0, W, H)); }
+        function edges() { var c = P.circ; return [0, 2.1, 4.2].map(function (a) { return [c.x + c.r * Math.cos(a), c.y + c.r * Math.sin(a)]; }); }
+        function circC() { return P.cone ? { x: P.circ.x, y: P.circ.y, r: P.circ.r, cone: P.cone } : P.circ; }
+        function dotAt(p, col, r, ring) { g.beginPath(); g.arc(p[0], p[1], r * U, 0, 7); if (ring) { g.lineWidth = 2.2 * U; g.strokeStyle = col; g.stroke(); } else { g.fillStyle = col; g.fill(); g.lineWidth = 1.2 * U; g.strokeStyle = "#fff"; g.stroke(); } }
+        function poly(pts, col, w, dash) { g.beginPath(); var pen = false; pts.forEach(function (q) { if (!q) { pen = false; return; } if (pen) g.lineTo(q[0], q[1]); else { g.moveTo(q[0], q[1]); pen = true; } }); g.lineWidth = w * U; g.strokeStyle = col; g.setLineDash(dash ? [6 * U, 4 * U] : []); g.stroke(); g.setLineDash([]); }
+        function draw() {
+          g.drawImage(src, 0, 0);
+          var c = preview || P.circ;
+          if (c && !preview && P.cone) poly(DGEO.coneOutline(img(), P.cone, src._fFac), "rgba(95,208,255,.95)", 2.4);
+          else if (c) { g.beginPath(); g.arc(c.x, c.y, c.r, 0, 7); g.lineWidth = 2.4 * U; g.strokeStyle = "rgba(95,208,255,.95)"; g.setLineDash([8 * U, 5 * U]); g.stroke(); g.setLineDash([]); }
+          ["f1", "f2", "th"].forEach(function (k) { if (!P[k]) return; if (rims[k]) poly(rims[k].concat([rims[k][0]]), "#f19a3b", 2.6); dotAt(P[k], "#f19a3b", 4); });
+          if (res && !res.err) { poly(res.ringPoly, "#ffd23f", 2, true); }
+          P.ring.forEach(function (q) { dotAt(q, "#ff9d2e", 5.5); });
+          if (res && !res.err && res.papPx.vis) { var pp = res.papPx; g.lineWidth = 3 * U; g.strokeStyle = "#5fd0ff"; g.beginPath(); g.moveTo(pp.x - 9 * U, pp.y - 9 * U); g.lineTo(pp.x + 9 * U, pp.y + 9 * U); g.moveTo(pp.x + 9 * U, pp.y - 9 * U); g.lineTo(pp.x - 9 * U, pp.y + 9 * U); g.stroke(); dotAt([res.gripPx.x, res.gripPx.y], "#9fb0cc", 3.5); }
+          var s = STEPS[Math.min(step, 4)];
+          $("#pp-t", wrap).textContent = (step < 4 ? (step + 1) + "/5 · " : "5/5 · ") + s[0] + (step >= 4 ? " (" + P.ring.length + "곳)" : "");
+          $("#pp-h", wrap).innerHTML = s[1];
+          $("#pp-go", wrap).disabled = !(step >= 4 && P.ring.length >= 3);
+        }
+        function toImg(ev) { var r = cv.getBoundingClientRect(); return [(ev.clientX - r.left) * W / r.width, (ev.clientY - r.top) * H / r.height]; }
+        function loupe(p, ev) {
+          var r = cv.getBoundingClientRect(), z = 3, L = 120, sw = L / z * W / r.width; lp.hidden = false;
+          lp.style.left = ((ev.clientX - r.left) < r.width / 2 ? r.width - L - 8 : 8) + "px"; lp.style.top = "8px";
+          lg.clearRect(0, 0, L, L); lg.drawImage(cv, p[0] - sw / 2, p[1] - sw / 2, sw, sw, 0, 0, L, L); lg.strokeStyle = "#ff3b3b"; lg.lineWidth = 1.5; lg.beginPath(); lg.moveTo(L / 2, L / 2 - 10); lg.lineTo(L / 2, L / 2 + 10); lg.moveTo(L / 2 - 10, L / 2); lg.lineTo(L / 2 + 10, L / 2); lg.stroke();
+        }
+        function near(p) { var R = 14 * U, best = null; ["f1", "f2", "th"].forEach(function (k) { if (P[k] && Math.hypot(P[k][0] - p[0], P[k][1] - p[1]) < R) best = { k: k }; }); P.ring.forEach(function (q, i) { if (Math.hypot(q[0] - p[0], q[1] - p[1]) < R) best = { k: "ring", i: i }; }); return best; }
+        function snap(k) { try { var f = DGEO.rimFit(img(), circC(), data(), P[k], src._fFac); if (f && f.ok && f.inl >= 0.55) { P[k] = f.center; rims[k] = f.poly; } else delete rims[k]; } catch (e) {} }
+        cv.addEventListener("pointerdown", function (ev) {
+          var p = toImg(ev); cv.setPointerCapture(ev.pointerId); res = null;
+          if (step === 0) { p0 = p; drag = { k: "circ" }; }
+          else { drag = near(p); if (!drag) { if (step <= 3) { var k = ["f1", "f2", "th"][step - 1]; P[k] = p; drag = { k: k }; } else { P.ring.push(p); drag = { k: "ring", i: P.ring.length - 1 }; } } }
+          loupe(p, ev); draw(); ev.preventDefault();
+        });
+        cv.addEventListener("pointermove", function (ev) {
+          if (!drag) return; var p = toImg(ev);
+          if (drag.k === "circ") preview = { x: (p0[0] + p[0]) / 2, y: (p0[1] + p[1]) / 2, r: Math.hypot(p[0] - p0[0], p[1] - p0[1]) / 2 };
+          else if (drag.k === "ring") P.ring[drag.i] = p; else P[drag.k] = p;
+          draw(); loupe(p, ev);
+        });
+        cv.addEventListener("pointerup", function () {
+          if (!drag) return; var d = drag; drag = null; lp.hidden = true;
+          if (d.k === "circ") { var c = preview; preview = null; if (!c || c.r < Math.min(W, H) * 0.08) { draw(); $("#pp-h", wrap).textContent = "조금 더 길게, 공 지름만큼 끌어주세요."; return; } P.circ = c; P.cone = null; try { var f = DGEO.silhouette(img(), c, data(), src._fFac); if (f && f.n >= 0.4 && f.rms < 0.01) P.cone = { c: f.c, a: f.a }; } catch (e) {} step = 1; }
+          else if (d.k !== "ring") { snap(d.k); if (step <= 3 && P[["f1", "f2", "th"][step - 1]]) step++; }
+          draw();
+        });
+        cv.addEventListener("pointercancel", function () { drag = null; preview = null; lp.hidden = true; draw(); });
+        $("#pp-undo", wrap).onclick = function () { res = null; if (step >= 4 && P.ring.length) P.ring.pop(); else if (step > 0) { step--; if (step === 0) { P.circ = P.cone = null; } else { var k = ["f1", "f2", "th"][step - 1]; P[k] = null; delete rims[k]; } } draw(); };
+        $("#pp-go", wrap).onclick = function () {
+          res = DGEO.papFromRing({ img: img(), edge: edges(), cone: P.cone, fFac: src._fFac, f1: P.f1, f2: P.f2, th: P.th, ring: P.ring, hand: hand });
+          draw(); if (res.err) { $("#pp-h", wrap).textContent = res.err; return; }
+          var shot = (function () { var c = P.circ, r = c.r * 1.08, x0 = Math.max(0, c.x - r), y0 = Math.max(0, c.y - r), sz = Math.min(2 * r, W - x0, H - y0), o = document.createElement("canvas"); o.width = o.height = 480; o.getContext("2d").drawImage(cv, x0, y0, sz, sz, 0, 0, 480, 480); return o.toDataURL("image/jpeg", 0.8); })();
+          showPap(res, shot);
+        };
+        fit(); draw(); window.addEventListener("resize", fit); try { new ResizeObserver(fit).observe($(".de-stage", wrap)); } catch (e) {}
+      }
+
+      function showPap(r, shot) {
+        var hand = st.profile.hand || "R", good = r.n >= 5 && r.spread >= 90 && r.rms < 0.12, h8 = Math.round(r.h * 8) / 8, v8 = Math.round(r.v * 8) / 8, cm = [];
+        if (r.n < 5) cm.push("링 위 점이 " + r.n + "곳이에요. 5곳 이상 찍으면 더 안정적이에요.");
+        if (r.spread < 90) cm.push("찍은 점이 링의 한쪽에 몰려 있어요(" + Math.round(r.spread) + "°). 링을 따라 넓게 퍼지게 찍어 주세요.");
+        if (r.rms >= 0.12) cm.push("찍은 점들이 한 원 위에 잘 안 놓여요. 플레어 링 여러 줄이 섞였을 수 있어요. 진한 첫 줄 하나만 따라 찍어 주세요.");
+        if (!src || !src._fFac) cm.push("사진에 렌즈 정보가 없어서 일반 1배 카메라로 가정했어요. 앨범에서 원본 사진을 고르면 더 정확해요.");
+        if (h8 < 2.5 || h8 > 7) cm.push("PAP 가로 값이 보통 범위(3~6½″)를 벗어났어요. 구멍과 링 위치를 다시 확인해 주세요.");
+        var rec = { id: "pp" + Date.now().toString(36), t: Date.now(), date: date, h: h8, v: v8, tilt: Math.round(r.tilt), good: good };
+        st.papHist.push(rec); if (st.papHist.length > 20) st.papHist.shift(); save();
+        wrap.innerHTML = '<div class="de-top"><div class="de-step"><b>🎯 PAP 결과 <span class="lab-beta">베타</span></b><span>' + esc(date || "") + " · " + (hand === "L" ? "왼손" : "오른손") + '</span></div><button type="button" class="de-x" aria-label="닫기">×</button></div>' +
+          '<div class="lab-res"><img class="lab-shot" alt="찍은 링과 찾은 PAP" src="' + shot + '"><div class="lab-nums" style="grid-template-columns:minmax(0,1fr)">' +
+          '<div><small>PAP 가로 (' + (hand === "L" ? "왼쪽" : "오른쪽") + ")</small><b>" + fracPlain(h8) + '<i>″</i></b></div><div><small>PAP 세로</small><b>' + (v8 >= 0 ? "위 " : "아래 ") + fracPlain(v8) + '<i>″</i></b></div>' +
+          (r.tilt > 0 && r.tilt < 40 ? '<div><small>축 기울기 (참고)</small><b>' + Math.round(r.tilt) + '<i>°</i></b></div>' : "") + "</div></div>" +
+          '<p class="lab-leg"><span class="sw" style="background:#ffd23f"></span>찾은 트랙 원 <span class="sw" style="background:#5fd0ff"></span>' + (r.papPx.vis ? "PAP(×)" : "PAP는 공 옆쪽이라 사진에선 안 보여요") + ' <span class="sw" style="background:#ff9d2e"></span>찍은 점</p>' +
+          '<ul class="de-lines"><li>' + (good ? "링 점이 고르게 찍혀서 믿을 만한 결과예요." : "결과가 조금 불안정해요. 아래 내용을 확인해 주세요.") + "</li>" + cm.map(function (x) { return "<li>" + x + "</li>"; }).join("") + "</ul>" +
+          '<p class="fn">표기는 프로샵 방식(그립 가운데에서 가로, 그다음 세로)이에요. 지공 추정과 궤적 계산이 이 PAP를 기준으로 바뀌어요.</p>' +
+          '<div class="de-bot"><button type="button" class="btn ghost" id="pp-re">다시 찍기</button><span class="sp"></span><button type="button" class="btn brand" id="pp-save">내 PAP로 저장</button></div>';
+        $(".de-x", wrap).onclick = close;
+        $("#pp-re", wrap).onclick = function () { tap(); };
+        $("#pp-save", wrap).onclick = function (e) { var pr = st.profile; pr.papCustom = true; pr.papH = clamp(h8, 2, 7); pr.papV = clamp(v8, -2, 2); save(); if (Mo.built) Mo.update(); e.target.textContent = "✓ 저장됨 (" + fracPlain(h8) + " × " + (v8 >= 0 ? "위 " : "아래 ") + fracPlain(v8) + ")"; e.target.disabled = true; };
       }
     }
     return { open: openLab };
