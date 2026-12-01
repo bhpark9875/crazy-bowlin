@@ -1887,9 +1887,9 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
   function model(img, circ, fFac) {
     var f = (fFac || 0.85) * Math.max(img.w, img.h);
     function ray(x, y) { return nrm([x - img.w / 2, -(y - img.h / 2), -f]); }
-    var rc = ray(circ.x, circ.y);
-    // angular radius of silhouette ~ atan(r/f) (exact enough near center)
-    var alpha = Math.atan(circ.r / f);
+    var rc, alpha;
+    if (circ.cone) { rc = circ.cone.c; alpha = circ.cone.a; } // exact: sphere centre direction + angular radius fitted from silhouette rays
+    else { rc = ray(circ.x, circ.y); alpha = Math.atan(circ.r / f); } // fallback: circle approximation (good near the image centre)
     var D = 1 / Math.sin(alpha); // distance to sphere center in ball-radius units
     var C = mul(rc, D);
     function onBall(x, y) { // unit normal of the visible point hit by the ray through pixel
@@ -1899,6 +1899,56 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
     function toPx(n) { var w = add(C, n), vis = dot(n, mul(w, -1)) > 0; return { x: img.w / 2 + f * w[0] / -w[2], y: img.h / 2 - f * w[1] / -w[2], vis: vis }; }
     return { onBall: onBall, toPx: toPx, C: C };
   }
+  // fit the silhouette cone: rays to edge points all make the same angle with the sphere-centre direction
+  // -> unit ray tips lie on one plane n.x = d; least-squares plane = smallest eigenvector of the scatter matrix
+  function coneFit(img, pts, fFac) {
+    var f = (fFac || 0.75) * Math.max(img.w, img.h), R = pts.map(function (p) { return nrm([p[0] - img.w / 2, -(p[1] - img.h / 2), -f]); });
+    if (R.length < 3) return null;
+    var m = [0, 0, 0]; R.forEach(function (r) { m = add(m, r); }); m = mul(m, 1 / R.length);
+    var S = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; R.forEach(function (r) { var d = sub(r, m); for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) S[i][j] += d[i] * d[j]; });
+    // smallest eigenvector via inverse iteration on (S + eps I)
+    var A = S.map(function (row, i) { return row.map(function (v, j) { return v + (i === j ? 1e-9 : 0); }); });
+    function solve3(M, b) { var a = M[0][0], b1 = M[0][1], c = M[0][2], d = M[1][0], e = M[1][1], f2 = M[1][2], g = M[2][0], h = M[2][1], k = M[2][2];
+      var det = a * (e * k - f2 * h) - b1 * (d * k - f2 * g) + c * (d * h - e * g); if (Math.abs(det) < 1e-30) return null;
+      var inv = [[e * k - f2 * h, c * h - b1 * k, b1 * f2 - c * e], [f2 * g - d * k, a * k - c * g, c * d - a * f2], [d * h - e * g, b1 * g - a * h, a * e - b1 * d]];
+      return [0, 1, 2].map(function (i) { return (inv[i][0] * b[0] + inv[i][1] * b[1] + inv[i][2] * b[2]) / det; }); }
+    var v = nrm(m);
+    for (var it = 0; it < 30; it++) { var w = solve3(A, v); if (!w) break; v = nrm(w); }
+    if (dot(v, m) < 0) v = mul(v, -1);
+    var cosA = dot(m, v); if (!(cosA > 0 && cosA < 1)) return null;
+    var res = R.map(function (r) { return Math.abs(dot(r, v) - cosA); }), rms = Math.sqrt(res.reduce(function (s, x) { return s + x * x; }, 0) / res.length);
+    return { c: v, a: Math.acos(cosA), rms: rms / Math.sin(Math.acos(cosA)) };
+  }
+  // find the ball's outline near the dragged circle: strongest colour edge on each radial ray, then a robust cone fit
+  function silhouette(img, circ, id, fFac) {
+    var W = id.width, H = id.height, D = id.data, NR = 90, out = [];
+    function px(x, y) { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= W || y >= H) return null; var k = (y * W + x) * 4; return [D[k], D[k + 1], D[k + 2]]; }
+    for (var a = 0; a < NR; a++) {
+      var th = a / NR * Math.PI * 2, cx = Math.cos(th), sy = Math.sin(th), best = null;
+      for (var r = circ.r * 0.85; r <= circ.r * 1.15; r += 1) {
+        var pi = px(circ.x + cx * (r - 3), circ.y + sy * (r - 3)), po = px(circ.x + cx * (r + 3), circ.y + sy * (r + 3)); if (!pi || !po) continue;
+        var gr = Math.abs(pi[0] - po[0]) + Math.abs(pi[1] - po[1]) + Math.abs(pi[2] - po[2]);
+        if (!best || gr > best.g) best = { g: gr, r: r };
+      }
+      if (best && best.g > 30) out.push([circ.x + cx * best.r, circ.y + sy * best.r]);
+    }
+    if (out.length < NR * 0.5) return null;
+    // robust: three rounds of fit -> drop the worst points -> refit (hands, reflections and insert rings pull single rays off)
+    var keep = out, fit2 = coneFit(img, out, fFac); if (!fit2) return null;
+    var f = (fFac || 0.75) * Math.max(img.w, img.h);
+    [0.85, 0.85, 0.85].forEach(function (q) {
+      var err = keep.map(function (p) { var r = nrm([p[0] - img.w / 2, -(p[1] - img.h / 2), -f]); return Math.abs(Math.acos(Math.max(-1, Math.min(1, dot(r, fit2.c)))) - fit2.a); });
+      var lim = err.slice().sort(function (x, y) { return x - y; })[Math.floor(err.length * q)];
+      var k2 = keep.filter(function (p, i) { return err[i] <= lim; }), nf = coneFit(img, k2, fFac); if (nf) { keep = k2; fit2 = nf; }
+    });
+    fit2.n = keep.length / NR; fit2.pts = keep;
+    return fit2;
+  }
+  function coneOutline(img, cone, fFac) {
+    var f = (fFac || 0.75) * Math.max(img.w, img.h), c = cone.c, u = nrm(cross(c, Math.abs(c[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0])), v = cross(u, c), out = [];
+    for (var i = 0; i <= 72; i++) { var q = i / 72 * Math.PI * 2, r = add(mul(c, Math.cos(cone.a)), add(mul(u, Math.sin(cone.a) * Math.cos(q)), mul(v, Math.sin(cone.a) * Math.sin(q)))); out.push([img.w / 2 + f * r[0] / -r[2], img.h / 2 - f * r[1] / -r[2]]); }
+    return out;
+  }
   // exp map on unit sphere from point g along tangent vector t (radians)
   function walk(g, t) { var th = Math.sqrt(dot(t, t)); if (th < 1e-9) return g; return nrm(add(mul(g, Math.cos(th)), mul(t, Math.sin(th) / th))); }
   function tangentTo(from, to) { return nrm(sub(to, mul(from, dot(from, to)))); }
@@ -1907,7 +1957,8 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
   // o: {img:{w,h}, edge:[[x,y]x3], f1,f2,[th], pin, [mb], hand:'R'|'L', papH, papV}
   function estimate(o) {
     var circ = circle3(o.edge); if (!circ) return { err: "공 테두리를 다시 찍어주세요 (세 점이 한 줄이에요)" };
-    var M = model(o.img, circ, o.fFac || 0.67), P = function (p) { return M.onBall(p[0], p[1]); };
+    if (o.cone) circ = { x: circ.x, y: circ.y, r: circ.r, cone: o.cone };
+    var M = model(o.img, circ, o.fFac || 0.75), P = function (p) { return M.onBall(p[0], p[1]); };
     var F1 = P(o.f1), F2 = P(o.f2), Fm = nrm(add(F1, F2)), T, virtualThumb = false;
     if (o.th) T = P(o.th);
     else { // virtual thumb: from finger midpoint, perpendicular to the finger line, toward image-down
@@ -1954,8 +2005,8 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
   }
   // fit a drilled hole's rim: up to 3 edge candidates per ray from the tap, then the best circle ON THE SPHERE
   // (perspective/foreshortening handled by the sphere model; concentric insert rings share one center)
-  function rimFit(img, circ, id, tap) {
-    var M = model(img, circ, 0.67), ppi = circ.r / R_IN, W = id.width, H = id.height, D = id.data;
+  function rimFit(img, circ, id, tap, fFac) {
+    var M = model(img, circ, fFac || 0.75), ppi = circ.r / R_IN, W = id.width, H = id.height, D = id.data;
     function px(x, y) { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= W || y >= H) return null; var k = (y * W + x) * 4; return [D[k], D[k + 1], D[k + 2]]; }
     var NR = 72, r0 = 0.14 * ppi, r1 = 0.9 * ppi, rays = [];
     for (var a = 0; a < NR; a++) {
@@ -1989,13 +2040,33 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
     for (var k = 0; k <= 48; k++) { var an = k / 48 * Math.PI * 2, q = walk(P, add(mul(t0, Math.cos(an) * cur.rho / R_IN), mul(t1, Math.sin(an) * cur.rho / R_IN))), pp = M.toPx(q); poly.push([pp.x, pp.y]); }
     return { ok: ok, center: [x, y], rho: cur.rho, inl: inl, shift: shift, poly: poly };
   }
-  return { estimate: estimate, circle3: circle3, rimFit: rimFit };
+  return { estimate: estimate, circle3: circle3, rimFit: rimFit, coneFit: coneFit, silhouette: silhouette, coneOutline: coneOutline };
 })();
 
   // ================= drilling estimate from a ball photo =================
   var GRIPS = [["normal", "일반 (엄지 사용)", 5, 0.5], ["thumbless", "덤리스", 5, 0.75], ["twohand", "투핸드", 4.5, 1]];
   function gripOf(pr) { return pr.grip || (pr.style === "thumbless" || pr.style === "twohand" ? pr.style : "normal"); }
   function papFor(pr) { var g = lookup(GRIPS, gripOf(pr)); return pr.papCustom ? { h: pr.papH, v: pr.papV, mine: true } : { h: g[2], v: g[3], mine: false }; }
+  // EXIF FocalLengthIn35mmFilm (tag 0xA405) from a JPEG; resolves null when absent
+  function exifF35(file) {
+    if (!file || !file.slice || !/jpe?g/i.test(file.type || "jpg")) return Promise.resolve(null);
+    return file.slice(0, 196608).arrayBuffer().then(function (buf) {
+      var v = new DataView(buf), n = v.byteLength, o = 2;
+      if (v.getUint16(0) !== 0xFFD8) return null;
+      while (o + 4 < n) {
+        var mk = v.getUint16(o), len = v.getUint16(o + 2);
+        if (mk === 0xFFE1 && v.getUint32(o + 4) === 0x45786966) {
+          var t = o + 10, le = v.getUint16(t) === 0x4949, g16 = function (p) { return v.getUint16(p, le); }, g32 = function (p) { return v.getUint32(p, le); };
+          function ifd(p, want) { var cnt = g16(t + p), out = {}; for (var i = 0; i < cnt; i++) { var e = t + p + 2 + i * 12, tag = g16(e); if (want.indexOf(tag) >= 0) out[tag] = { type: g16(e + 2), val: e + 8 }; } return out; }
+          var a = ifd(g32(t + 4), [0x8769]); if (!a[0x8769]) return null;
+          var b = ifd(g32(a[0x8769].val), [0xA405]); if (!b[0xA405]) return null;
+          var f35 = g16(b[0xA405].val); return f35 >= 10 && f35 <= 300 ? f35 : null;
+        }
+        if ((mk & 0xFF00) !== 0xFF00) break; o += 2 + len;
+      }
+      return null;
+    }).catch(function () { return null; });
+  }
   function r8(v) { return Math.round(v * 8) / 8; }
   function deRead(e, asym, sym) {
     var out = [], pos = e.pin.y > e.fingerY + 0.3 ? "up" : e.pin.y < e.fingerY - 0.3 ? "down" : "mid";
@@ -2118,11 +2189,14 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
       $("#de-gd").onclick = function () { openDeGuide(null); };
       function pick(e) {
         var f = e.target.files && e.target.files[0]; e.target.value = ""; if (!f) return;
-        var u = URL.createObjectURL(f), im = new Image();
+        var u = URL.createObjectURL(f), im = new Image(), f35 = null, cRef = null;
+        function setF(c) { if (c && f35) c._fFac = clamp(f35 / 43.27 * Math.hypot(c.width, c.height) / Math.max(c.width, c.height), 0.45, 3); } // 35 mm-equivalent focal from the photo's EXIF
+        exifF35(f).then(function (v) { f35 = v; setF(cRef); });
         im.onload = function () {
           var sc = Math.min(1, 1600 / Math.max(im.width, im.height)), c = document.createElement("canvas");
           c.width = Math.round(im.width * sc); c.height = Math.round(im.height * sc);
           c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+          cRef = c; setF(c);
           $(".de-guide", body).hidden = true; $(".pt-acts", body).hidden = true;
           tapper(c);
         };
@@ -2151,6 +2225,10 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
         function flash(t) { var h = $("#de-h", full); if (h) { h.textContent = t; h.style.color = "#ffd23f"; setTimeout(function () { if (h) h.style.color = ""; }, 2200); } }
         function reset() { rims = {}; pts = {}; cur = 0; inHole = false; done = false; hist = []; res = null; buildSteps(); }
         reset();
+        function imgData() { return ID || (ID = src.getContext("2d").getImageData(0, 0, src.width, src.height)); }
+        // refine the outline: find the ball's real edge around the circle and fit the silhouette cone (exact for off-centre balls)
+        function fitCone() { pts.cone = null; var c = circ(); if (!c) return; try { var f = DGEO.silhouette({ w: cv.width, h: cv.height }, c, imgData(), src._fFac); if (f && f.n >= 0.4 && f.rms < 0.01) pts.cone = { c: f.c, a: f.a }; } catch (e) {} }
+        function circC() { var c = circ(); return c && pts.cone ? { x: c.x, y: c.y, r: c.r, cone: pts.cone } : c; }
         function circ() { if (pts.circ) return pts.circ; return pts.e1 && pts.e2 && pts.e3 ? DGEO.circle3([pts.e1, pts.e2, pts.e3]) : null; }
         function edges() { var c = circ(); if (!c) return null; if (pts.e1 && !pts.circ) return [pts.e1, pts.e2, pts.e3]; return [0, 2.1, 4.2].map(function (a) { return [c.x + c.r * Math.cos(a), c.y + c.r * Math.sin(a)]; }); }
         function dot(p, col, rr, ring) { g.beginPath(); g.arc(p[0], p[1], rr * U, 0, 7); if (ring) { g.lineWidth = 2.2 * U; g.strokeStyle = col; g.stroke(); } else { g.fillStyle = col; g.fill(); g.lineWidth = 1.2 * U; g.strokeStyle = "#fff"; g.stroke(); } }
@@ -2159,7 +2237,8 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
         function draw() {
           g.drawImage(src, 0, 0);
           var c = preview || circ();
-          if (c) { g.beginPath(); g.arc(c.x, c.y, c.r, 0, 7); g.lineWidth = 2.4 * U; g.strokeStyle = "rgba(95,208,255,.95)"; g.setLineDash([8 * U, 5 * U]); g.stroke(); g.setLineDash([]); if (preview) dot([c.x, c.y], "#5fd0ff", 3); }
+          if (c && !preview && pts.cone) { g.beginPath(); DGEO.coneOutline({ w: cv.width, h: cv.height }, pts.cone, src._fFac).forEach(function (q, i) { if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); }); g.lineWidth = 2.4 * U; g.strokeStyle = "rgba(95,208,255,.95)"; g.stroke(); }
+          else if (c) { g.beginPath(); g.arc(c.x, c.y, c.r, 0, 7); g.lineWidth = 2.4 * U; g.strokeStyle = "rgba(95,208,255,.95)"; g.setLineDash([8 * U, 5 * U]); g.stroke(); g.setLineDash([]); if (preview) dot([c.x, c.y], "#5fd0ff", 3); }
           ["e1", "e2", "e3"].forEach(function (k) { if (pts[k]) dot(pts[k], "#3579c9", 4); });
           ["f1", "f2", "th"].forEach(function (k) { if (!pts[k]) return; if (rims[k]) { g.beginPath(); rims[k].forEach(function (q, i) { if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); }); g.closePath(); g.lineWidth = 2.6 * U; g.strokeStyle = "#f19a3b"; g.stroke(); dot(pts[k], "#f19a3b", 3); } else dot(pts[k], "#f19a3b", 11, true); });
           if (pts.th) label(pts.th, "엄지", "#f19a3b");
@@ -2236,14 +2315,15 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
             if (k === "circ") {
               var c = preview; preview = null;
               if (!c || c.r < Math.min(cv.width, cv.height) * 0.08) { draw(); $("#de-h", full).textContent = "조금 더 길게 끌어주세요. 공의 왼쪽 끝 → 오른쪽 끝처럼 지름만큼 끌면 돼요."; return; }
-              pts.circ = c; next(); return;
+              pts.circ = c; fitCone(); next(); return;
             }
             if (p[0] < 0 || p[1] < 0 || p[0] > cv.width || p[1] > cv.height) { draw(); return; }
             pts[k] = p; inHole = false; delete rims[k];
             if (/^(f1|f2|th)$/.test(k) && circ()) {
-              var fit = null; try { fit = DGEO.rimFit({ w: cv.width, h: cv.height }, circ(), ID || (ID = src.getContext("2d").getImageData(0, 0, src.width, src.height)), p); } catch (e) {}
+              var fit = null; try { fit = DGEO.rimFit({ w: cv.width, h: cv.height }, circC(), imgData(), p, src._fFac); } catch (e) {}
               if (fit && fit.ok && fit.inl >= 0.55) { pts[k] = fit.center; rims[k] = fit.poly; } else warnRim = true;
             }
+            if (k === "e3" && circ()) fitCone();
             if (k === "e3" && !circ()) { delete pts.e3; draw(); $("#de-h", full).textContent = "세 점이 한 줄이에요. 테두리의 다른 곳을 눌러주세요."; return; }
             next();
             if (warnRim) { warnRim = false; flash("⚠ 방금 구멍은 테두리를 못 찾아서 찍은 위치를 그대로 썼어요"); }
@@ -2252,7 +2332,7 @@ button.tag{font:inherit;font-family:var(--font-num);cursor:pointer;-webkit-appea
         }
         function finish() {
           done = true; var P = papFor(pr);
-          function run(hd) { return DGEO.estimate({ img: { w: cv.width, h: cv.height }, edge: edges(), f1: pts.f1, f2: pts.f2, th: pts.th, pin: pts.pin, mb: pts.mb, cg: pts.cg, hand: hd, papH: P.h, papV: P.v }); }
+          function run(hd) { return DGEO.estimate({ img: { w: cv.width, h: cv.height }, edge: edges(), cone: pts.cone || null, fFac: src._fFac, f1: pts.f1, f2: pts.f2, th: pts.th, pin: pts.pin, mb: pts.mb, cg: pts.cg, hand: hd, papH: P.h, papV: P.v }); }
           function bad(r) { return !!r && !r.err && (r.pinPap > 6.9 || (r.drillRef === "MB" && r.drill > 95) || (r.mbPap != null && r.mbPap > 7.5)); } // CG is optional: it must never block saving
           var other = hand === "L" ? "R" : "L", flip = null;
           var cgHint = null; // CG far from this hand's PAP but close to the other hand's → probably the other hand's ball (a hint only, never blocks)
