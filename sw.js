@@ -1,5 +1,5 @@
 // Crazy Bowl-in service worker: 앱을 고친 뒤 다시 올릴 때는 VERSION 숫자를 올려주세요.
-const VERSION = "bowlin-v49";
+const VERSION = "bowlin-v58";
 const MODELS = "bowlin-models-1"; // AI files (pose / text recognition) kept across app updates
 const MODEL_HOSTS = ["cdn.jsdelivr.net", "storage.googleapis.com"];
 const ASSETS = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png", "./favicon.png"];
@@ -29,8 +29,7 @@ self.addEventListener("fetch", (e) => {
   if (e.request.mode === "navigate") {
     // 화면(HTML)은 인터넷 우선, 끊기면 저장해둔 걸로 실행
     e.respondWith(fetch(e.request).then((res) => {
-      const copy = res.clone();
-      caches.open(VERSION).then((c) => c.put("./index.html", copy));
+      if (res.ok && !res.redirected && /\/(index\.html)?$/.test(url.pathname)) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put("./index.html", copy)); }
       return res;
     }).catch(() => caches.match("./index.html")));
     return;
